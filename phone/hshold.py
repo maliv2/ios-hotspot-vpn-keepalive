@@ -12,23 +12,25 @@
 # Also, wifid stops the hotspot 90 s after the last client leaves (MIS idle timer). While the hotspot is on,
 # hshold asks misctl to re-arm discovery every 60 s, which restarts that timer. If the hotspot is off (mis=0)
 # it is left alone. Without the misctl binary this part is skipped.
-import os, plistlib, re, socket, struct, subprocess, threading, time
+import itertools, os, plistlib, re, socket, struct, subprocess, threading, time
 
 import hotspot
 
 PORT = 62078
+CONNECT_TIMEOUT = 5  # seconds for TCP connect and, separately, the first QueryType reply
 INTERVAL = 10      # seconds between QueryType requests
 KEEPIDLE = 10      # also send TCP keepalives between requests (Darwin TCP_KEEPALIVE)
 KEEPCNT = 6        # a dead client is dropped after ~70 s; a 60 s read timeout used to close the socket itself and put the client to sleep
 REFUSED_BACKOFF = 30  # a freshly joined iPhone can open 62078 a few seconds late; a long backoff delayed the hold by minutes
 MISCTL = os.environ.get('HSHOLD_MISCTL', '/var/jb/usr/local/bin/misctl')
 REARM = 60         # wifid's idle timer is 90 s; disc 1 does not affect connected clients
-LABELS = ('hshold', 'hshold-b')  # separate assertion names on the client; a counter is appended on every renewal
+LABELS = ('hshold', 'hshold-b')  # separate assertion names on the client; a fresh suffix is used for every connection
 ROTATE = 240       # the shortest powerd assertion timeout seen was 10 min; the two labels are offset by ROTATE/2
 ARP = re.compile(r'\((\d+\.\d+\.\d+\.\d+)\) at ([0-9a-f:]+) on ' + re.escape(hotspot.IFACE))
 
 active = set()
 backoff = {}
+generations = itertools.count(time.time_ns())
 
 def log(m):
     print(time.strftime('%F %T'), m, flush=True)
@@ -41,18 +43,30 @@ def clients():
     own = hotspot.address()
     return [ip for ip, mac in ARP.findall(out) if ip != own]
 
-def query(s, req):
+def receive(s, size, deadline):
+    data = bytearray()
+    while len(data) < size:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('lockdown handshake timed out')
+            s.settimeout(remaining)
+        chunk = s.recv(size - len(data))
+        if not chunk:
+            raise EOFError('closed by client')
+        data.extend(chunk)
+    return data
+
+def query(s, req, deadline=None):
     s.sendall(struct.pack('>I', len(req)) + req)
-    hdr = s.recv(4, socket.MSG_WAITALL)
-    if len(hdr) < 4:
-        raise EOFError('closed by client')
-    n = struct.unpack('>I', hdr)[0]
-    return plistlib.loads(s.recv(n, socket.MSG_WAITALL))
+    hdr = receive(s, 4, deadline)
+    size = struct.unpack('>I', hdr)[0]
+    return plistlib.loads(receive(s, size, deadline))
 
 def connect(ip, req):
     # (socket, None) on success; (None, 'refused') if 62078 is closed or not lockdownd; (None, exception) otherwise.
     try:
-        s = socket.create_connection((ip, PORT), timeout=5)
+        s = socket.create_connection((ip, PORT), timeout=CONNECT_TIMEOUT)
     except ConnectionRefusedError:
         return None, 'refused'
     except Exception as e:
@@ -62,47 +76,49 @@ def connect(ip, req):
         s.setsockopt(socket.IPPROTO_TCP, getattr(socket, 'TCP_KEEPALIVE', 0x10), KEEPIDLE)
         s.setsockopt(socket.IPPROTO_TCP, getattr(socket, 'TCP_KEEPINTVL', 0x101), KEEPIDLE)
         s.setsockopt(socket.IPPROTO_TCP, getattr(socket, 'TCP_KEEPCNT', 0x102), KEEPCNT)
-        s.settimeout(None)
-        if query(s, req).get('Type') != 'com.apple.mobile.lockdown':
+        if query(s, req, time.monotonic() + CONNECT_TIMEOUT).get('Type') != 'com.apple.mobile.lockdown':
             s.close()
             return None, 'refused'
+        s.settimeout(None)
     except Exception as e:
         s.close()
         return None, e
     return s, None
 
-def request(label, n):
-    return plistlib.dumps({'Label': '%s-%d' % (label, n), 'Request': 'QueryType'})
+def request(label):
+    # Rejoins and daemon restarts also need fresh assertion labels.
+    return plistlib.dumps({'Label': '%s-%x' % (label, next(generations)), 'Request': 'QueryType'})
 
 def hold(ip, label, offset):
     key = (ip, label)
-    gen = 0
-    req = request(label, gen)
+    req = request(label)
     s, err = connect(ip, req)
     if s is None:
         if err == 'refused':
             backoff[ip] = time.time() + REFUSED_BACKOFF
         active.discard(key)
         return
-    start = time.time()
+    start = time.monotonic()
     renew = start + offset
     log('%s %s holding' % (ip, label))
     try:
         while True:
             time.sleep(INTERVAL)
-            if time.time() >= renew:
-                # the old connection is closed only after the new one is up, so the assertion never lapses
-                nreq = request(label, gen + 1)
+            if time.monotonic() >= renew:
+                # Keep the old assertion until the new connection answers.
+                nreq = request(label)
                 n, err = connect(ip, nreq)
                 if n is not None:
                     s.close()
-                    s, req, gen = n, nreq, gen + 1
-                    renew = time.time() + ROTATE
+                    s, req = n, nreq
+                    renew = time.monotonic() + ROTATE
+                    log('%s %s renewed' % (ip, label))
                 else:
-                    renew = time.time() + 30
+                    renew = time.monotonic() + 30
+                    log('%s %s renewal failed: %r' % (ip, label, err))
             query(s, req)
     except Exception as e:
-        log('%s %s dropped after %ds: %r' % (ip, label, time.time() - start, e))
+        log('%s %s dropped after %ds: %r' % (ip, label, time.monotonic() - start, e))
     finally:
         s.close()
         active.discard(key)
